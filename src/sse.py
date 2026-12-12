@@ -18,11 +18,14 @@ from . import auth
 from .cli_client import extract_result_text as _cli_extract_text
 from .cli_client import complete_tool_call_signature as _complete_tool_call_signature
 from .cli_client import deduplicate_tool_calls as _deduplicate_tool_calls
+from .cli_client import extract_native_tool_fragments as _extract_native_tool_fragments
+from .cli_client import extract_text_tool_calls as _extract_text_tool_calls
 from .cli_client import extract_tool_calls as _extract_tool_calls
 from .cli_client import extract_usage as _cli_extract_usage
 from .cli_client import normalize_tool_call as _normalize_tool_call
 from .cli_client import strip_tool_call_blocks as _strip_tool_call_blocks
 from .cli_client import tool_call_signature as _tool_call_signature
+from .native_tools import NativeToolCalls, argument_objects, repair_tail
 from .token_usage import usage_details
 
 logger = logging.getLogger(__name__)
@@ -1214,11 +1217,7 @@ class ToolCallAccumulator:
                 # 起点；孤立的 } ] 空串是上游并发流的遗留闭合帧，直接丢弃。
                 first = str(function.get("arguments") or "").lstrip()[:1]
                 if first not in ("{", "["):
-                    import logging as _lg
-                    _lg.getLogger("trae-cn-relay").warning(
-                        "[junk-drop] orphan fragment %r",
-                        str(function.get("arguments") or "")[:30],
-                    )
+                    logger.debug("ignored orphan tool argument fragment")
                     continue
             existing = self._calls.get(key)
             if existing is not None:
@@ -1486,185 +1485,55 @@ class ToolCallAccumulator:
         return [self._calls[key] for key in self._order]
 
 
-    def set_calls(self, calls: list[dict]) -> None:
-        """Replace the aggregated calls (used after repair/split)."""
-        self._calls = {}
-        self._order = []
-        self._correlation_keys = {}
-        self._public_keys = {}
-        self._source_indexes = {}
-        self._indexes = {}
-        for idx, c in enumerate(calls):
-            cid = self._unique_public_id(str(c.get("id") or f"call_repair_{idx}"))
-            c["id"] = cid
-            key = self._new_storage_key(c)
-            self._calls[key] = c
-            self._order.append(key)
-            correlation = str(c.get("_correlation_key") or "")
-            if correlation:
-                self._correlation_keys[correlation] = key
-            self._public_keys[cid] = key
-            source_index = c.get("index")
-            if not isinstance(source_index, int):
-                source_index = c.get("_source_index")
-            if not isinstance(source_index, int):
-                source_index = idx
-            self._source_indexes[key] = source_index
-            self._indexes[key] = idx
-
-
-def _repair_json_arguments(arguments: str) -> str:
-    """Best-effort repair of a truncated native tool arguments string.
-
-    Trae's native stream occasionally drops the final fragment(s) of a tool
-    call, leaving arguments like ``{"command": "git status"`` without the
-    closing ``}`` (or with a dangling quote). Never raise on malformed input;
-    return the original string when we cannot repair confidently.
-    """
-    if not arguments:
-        return arguments
-    try:
-        json.loads(arguments)
-        return arguments
-    except Exception:
-        pass
-    repaired = arguments.rstrip()
-    stack = []
-    in_str = False
-    esc = False
-    for ch in repaired:
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch in "{[":
-            stack.append(ch)
-        elif ch in "}]":
-            if stack:
-                stack.pop()
-    if in_str:
-        repaired += '"'
-    closing = {"{": "}", "[": "]"}
-    for opener in reversed(stack):
-        repaired += closing[opener]
-    try:
-        json.loads(repaired)
-        return repaired
-    except Exception:
-        return arguments
-
-
-def _split_json_stream(text: str):
-    """从 {..}{..} 拼接串里切出一个个合法 JSON 对象（raw_decode）。"""
-    out = []
-    i = 0
-    n = len(text)
-    while i < n:
-        while i < n and text[i] in " \t\r\n":
-            i += 1
-        if i >= n:
-            break
-        if text[i] not in "{[":
-            return None
-        try:
-            obj, end = json.JSONDecoder().raw_decode(text, i)
-        except Exception:
-            return None
-        out.append(obj)
-        i = end
-    return out
+def _invalid_native_tool(name: str, usage: Any) -> InvalidNativeToolArguments:
+    message = (
+        f"Trae upstream returned invalid JSON arguments for tool {name}"
+        if name
+        else "Trae upstream returned tool arguments for an unknown call without a function name"
+    )
+    return InvalidNativeToolArguments(
+        message, retryable=False, usage=usage, observed_model_event=True
+    )
 
 
 def _ensure_native_tool_arguments(
     calls: list[dict], usage: Any = None, *, strict: bool = False
 ) -> list[dict]:
-    """Validate/repair/split malformed native delta tool arguments."""
-    repaired_any = False
+    """Only JSON objects can cross the public tool-call boundary."""
     kept: list[dict] = []
     for call in calls:
         function = call.get("function") or {}
-        arguments = function.get("arguments")
-        if arguments is None or not str(arguments).strip():
-            function["arguments"] = "{}"
-            kept.append(call)
+        arguments = function.get("arguments") or ""
+        if arguments.strip() in {"}", "]"}:
             continue
-        try:
-            json.loads(arguments)
-            kept.append(call)
-            continue
-        except (TypeError, ValueError):
-            pass
-        parts = _split_json_stream(arguments)
-        if parts is not None:
-            if len(parts) > 1:
-                logger.warning(
-                    "[split] call=%s split %d objects",
-                    function.get("name") or "?",
-                    len(parts),
-                )
-            seen_signatures: set[str] = set()
-            for idx, obj in enumerate(parts):
-                new_call = dict(call)
-                new_fn = dict(function)
-                new_fn["arguments"] = json.dumps(obj, ensure_ascii=False)
-                new_call["function"] = new_fn
-                signature = _tool_call_signature(new_call)
-                if signature and signature in seen_signatures:
-                    logger.warning(
-                        "[split-drop] repeated object in one native stream call=%s",
-                        function.get("name") or "?",
-                    )
-                    repaired_any = True
-                    continue
-                if signature:
-                    seen_signatures.add(signature)
-                if idx > 0:
-                    new_call["id"] = f"{call.get('id')}:{idx}"
-                kept.append(new_call)
-            repaired_any = True
-            continue
-        fixed = _repair_json_arguments(arguments)
-        if fixed != arguments:
-            try:
-                json.loads(fixed)
-                function["arguments"] = fixed
-                repaired_any = True
-                logger.warning(
-                    "[repair] call=%s %r -> %r",
-                    function.get("name") or "?",
-                    str(arguments)[:80],
-                    str(fixed)[:80],
-                )
-                kept.append(call)
-                continue
-            except Exception:
-                pass
-        stripped = arguments.strip()
-        if stripped in ("}", "]", "", "{}", "[]"):
-            logger.warning("[drop] orphan closing fragment %r", stripped[:30])
-            continue
-        logger.warning(
-            "[tool-drop] dropping unusable call %s args=%r",
-            function.get("name") or "?",
-            str(arguments)[:200],
-        )
-        repaired_any = True
-        if strict:
-            raise InvalidNativeToolArguments(
-                "Trae upstream returned invalid JSON arguments for tool "
-                f"{function.get('name') or '?'}",
-                retryable=False,
-                usage=usage,
-                observed_model_event=True,
+        parts = argument_objects(arguments)
+        if not parts:
+            fixed = repair_tail(arguments)
+            if fixed != arguments:
+                logger.debug("repaired native tool closing delimiters")
+                parts = [fixed]
+        if not parts:
+            logger.warning(
+                "[tool-drop] invalid native tool arguments (length=%d)", len(arguments)
             )
-    if repaired_any:
-        logger.warning("[repair] repaired/split/dropped unusable tool call(s) this turn")
+            if strict:
+                raise _invalid_native_tool(function.get("name") or "", usage)
+            continue
+        seen: set[str] = set()
+        for index, part in enumerate(parts):
+            if len(parts) > 1:
+                # Retain the legacy split format while preserving original
+                # argument bytes for normal, already complete calls.
+                part = json.dumps(json.loads(part), ensure_ascii=False)
+            item = {**call, "function": {**function, "arguments": part}}
+            if index:
+                item["id"] = f"{call['id']}:{index}"
+            if len(parts) > 1:
+                signature = _tool_call_signature(item)
+                if signature in seen:
+                    continue
+                seen.add(signature)
+            kept.append(item)
     return kept
 
 
@@ -1788,29 +1657,33 @@ def _calls_from_payload(data: Any) -> list[dict]:
     return _deduplicate_tool_calls(calls)
 
 
-def _tool_names(tools: Any) -> Optional[set[str]]:
-    """Return normalized caller tool names.
+def _tool_catalog(tools: Any, tool_choice: Any) -> dict[str, dict] | None:
+    """Resolve the caller's allowlist and named tool choice once per turn.
 
     ``None`` means the caller did not provide a tools field (legacy translator
-    callers keep the old pass-through behavior); an empty set means tools were
+    callers keep the old pass-through behavior); an empty dict means tools were
     explicitly disabled for this request.
     """
+    if tool_choice == "none":
+        return {}
+    selected = _required_tool_label(tool_choice) if isinstance(tool_choice, dict) else None
+    selected = (selected or "").strip()
     if tools is None:
-        return None
+        return {selected: {}} if selected else None
     if isinstance(tools, dict):
         tools = list(tools.values())
     if not isinstance(tools, list):
-        return set()
-    names: set[str] = set()
+        return {}
+    catalog = {}
     for tool in tools:
         if not isinstance(tool, dict):
             continue
         function = tool.get("function")
         candidate = function if isinstance(function, dict) else tool
-        name = candidate.get("name") if isinstance(candidate, dict) else None
-        if isinstance(name, str) and name.strip():
-            names.add(name.strip())
-    return names
+        name = candidate.get("name")
+        if isinstance(name, str) and name.strip() and (not selected or name.strip() == selected):
+            catalog[name.strip()] = candidate
+    return catalog
 
 
 def _filter_tool_calls(
@@ -1821,31 +1694,14 @@ def _filter_tool_calls(
 ) -> list[dict]:
     if not isinstance(calls, list):
         return []
-    names = _tool_names(allowed_tools)
-    if tool_choice == "none" or not names:
-        # ``names is None`` means the caller omitted an explicit catalog.  It
-        # must still honor an explicit ``tool_choice=none``; an empty set means
-        # tools were explicitly disabled and therefore suppresses calls too.
-        if tool_choice == "none" or names == set():
-            return []
-        # No catalog + auto/required is a valid TraeWork custom ingress. Keep
-        # parsed protocol calls and apply the remaining policy below.
-    selected: Optional[str] = None
-    if isinstance(tool_choice, dict):
-        fn = tool_choice.get("function")
-        if not isinstance(fn, dict):
-            fn = tool_choice
-        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
-            selected = fn["name"].strip()
+    catalog = _tool_catalog(allowed_tools, tool_choice)
     filtered: list[dict] = []
     seen: set[str] = set()
     for call in calls:
         if not isinstance(call, dict):
             continue
         name = _call_function_name(call)
-        if names is not None and name not in names:
-            continue
-        if selected and name != selected:
+        if catalog is not None and name not in catalog:
             continue
         call_id = str(call.get("id") or "")
         identity = str(call.get("_correlation_key") or call_id)
@@ -1894,26 +1750,6 @@ def _suppress_completed_tool_calls(
             continue
         filtered.append(call)
     return filtered
-
-
-def _contains_completed_tool_repeat(
-    calls: Any, completed_tool_signatures: Any = None
-) -> bool:
-    if not isinstance(calls, list):
-        return False
-    protected = {
-        str(value)
-        for value in (completed_tool_signatures or [])
-        if isinstance(value, str) and value
-    }
-    if not protected:
-        return False
-    return any(
-        isinstance(call, dict)
-        and (signature := _tool_call_signature(call))
-        and signature in protected
-        for call in calls
-    )
 
 
 def _filter_for_accumulator(
@@ -2195,6 +2031,247 @@ def _merge_plan_message_text(plan_text: str, message_text: str) -> str:
     return plan.rstrip() + "\n\n" + message.lstrip()
 
 
+async def _iter_ide_frames(response):
+    """Read standard SSE and Trae's legacy adjacent single-line frames."""
+    event = ""
+    data: list[str] = []
+    async for line in _iter_stream_lines(response):
+        if line is _STREAM_HEARTBEAT:
+            yield line
+            continue
+        if line is None or line.lstrip().startswith(":"):
+            continue
+        field, _, value = line.strip().partition(":")
+        field = field.lower()
+        if not field or field == "event":
+            if event == "done":
+                yield "done", {}
+                return
+            data.clear()
+            event = _normalize_event_name(value) if field else ""
+            continue
+        if field != "data":
+            continue
+        value = value.strip()
+        if value.upper() == "[DONE]":
+            yield "done", {}
+            return
+        data.append(value)
+        body = "\n".join(data)
+        try:
+            obj = json.loads(body)
+        except json.JSONDecodeError as exc:
+            # If a legacy frame is irreparably malformed, don't consume the
+            # rest of an unseparated stream as its continuation.
+            if body[exc.pos :].strip() and not exc.msg.startswith("Unterminated string"):
+                data.clear()
+                if len(body) != len(value):
+                    try:
+                        obj = json.loads(value)
+                    except json.JSONDecodeError:
+                        continue
+                else:
+                    continue
+            else:
+                continue
+        event_type = event or _payload_event_name(obj)
+        data.clear()
+        event = ""
+        if isinstance(obj, dict) or event_type == "done":
+            yield event_type, obj if isinstance(obj, dict) else {}
+        if event_type == "done":
+            return
+    if event == "done":
+        yield "done", {}
+
+
+class _IdeTurn:
+    """One upstream turn, independent of the client's output format."""
+
+    def __init__(self, model: str, metadata: dict | None):
+        self.model = model
+        self.metadata = metadata
+        self.tools = NativeToolCalls()
+        self.reasoning = ProtocolTextAccumulator()
+        self.text = ProtocolTextAccumulator()
+        self.usage = None
+        self.provider = ""
+        self.finish_reason = "stop"
+        self.terminal = False
+
+    @property
+    def observed(self) -> bool:
+        return bool(
+            self.tools.has_calls
+            or self.reasoning.raw
+            or self.usage is not None
+            or self.provider
+            or (isinstance(self.metadata, dict) and self.metadata.get("usage_turn_id"))
+        )
+
+    def add(self, event: str, data: dict, content_count: int) -> str:
+        _capture_upstream_metadata(self.metadata, data)
+        if event == "error":
+            _raise_upstream_event_error(
+                data,
+                content_count=content_count,
+                reasoning_text=self.reasoning,
+                tool_calls=self.tools,
+                usage=self.usage,
+                upstream_metadata=self.metadata,
+            )
+        if event == "token_usage":
+            self.usage = _map_usage(data.get("usage") or data)
+            return ""
+        provider = _provider_model_name({**data, "event": event})
+        if provider:
+            _check_provider_model(self.model, provider)
+            self.provider = provider
+        if data.get("usage"):
+            self.usage = _map_usage(data["usage"])
+
+        # A finish hint can precede further deltas. Consume the actual done
+        # frame, including its tools and usage, before ending the turn.
+        self.terminal = event == "done"
+        reason = _payload_finish_reason(data)
+        self.finish_reason = reason or self.finish_reason
+        self.tools.add(
+            _extract_native_tool_fragments(data),
+            terminal=self.terminal,
+            finish_hint=str(reason or "").lower()
+            in {
+                "tool_calls",
+                "tool-calls",
+                "function_call",
+                "tool_use",
+                "tool",
+            },
+        )
+
+        reasoning = _payload_reasoning_text(data)
+        if not reasoning and event == "reasoning_delta":
+            reasoning = _payload_text_delta(data)
+        raw = data.get("response") if isinstance(data.get("response"), str) else ""
+        if not raw and event in {
+            "text_delta",
+            "translated_text",
+            "accumulated",
+            "assistant_message",
+        }:
+            raw = _payload_text_delta(data)
+        embedded, visible = _split_embedded_reasoning(raw)
+        _, reasoning_calls = self.reasoning.add(reasoning)
+        if embedded:
+            _, embedded_calls = self.reasoning.add(embedded)
+            reasoning_calls.extend(embedded_calls)
+        delta, response_calls = self.text.add(visible)
+        message = data.get("message")
+        content = message.get("content") if isinstance(message, dict) else data.get("content")
+        self.tools.add(_extract_text_tool_calls(content) + reasoning_calls + response_calls)
+        return delta
+
+    def finish_text(self) -> str:
+        _, reasoning_calls = self.reasoning.finalize()
+        delta, response_calls = self.text.finalize()
+        self.tools.add(reasoning_calls + response_calls)
+        return delta
+
+    def finish_tools(
+        self,
+        *,
+        require_terminal: bool,
+        had_content: bool,
+        allowed_tools: Any,
+        tool_choice: Any,
+        parallel_tool_calls: Any,
+        completed_tool_signatures: Any,
+    ) -> list[dict]:
+        if require_terminal and not self.terminal:
+            observed = had_content or self.observed
+            raise IncompleteUpstreamResponse(
+                "Trae raw upstream ended before its terminal event",
+                retryable=not observed,
+                usage=self.usage,
+                observed_model_event=observed,
+            )
+        calls, saw_repeat = _finish_ide_tools(
+            self.tools,
+            self.usage,
+            allowed_tools,
+            tool_choice,
+            parallel_tool_calls,
+            completed_tool_signatures,
+        )
+        if not had_content and not calls and saw_repeat:
+            raise RepeatedCompletedToolResponse(
+                "Trae upstream repeated only already completed tool calls",
+                retryable=False,
+                usage=self.usage,
+                observed_model_event=True,
+            )
+        return calls
+
+    def empty_error(self) -> EmptyUpstreamResponse:
+        return EmptyUpstreamResponse(
+            "Trae raw upstream returned no text or tool call",
+            retryable=not self.observed,
+            usage=self.usage,
+            observed_model_event=self.observed,
+        )
+
+
+def _finish_ide_tools(
+    buffered: NativeToolCalls,
+    usage: Any,
+    allowed_tools: Any,
+    tool_choice: Any,
+    parallel_tool_calls: Any,
+    completed_tool_signatures: Any,
+) -> tuple[list[dict], bool]:
+    catalog = _tool_catalog(allowed_tools, tool_choice)
+    if catalog == {}:
+        return [], False
+    calls: list[dict] = []
+    used: set[str] = set()
+    saw_repeat = False
+    protected = {s for s in completed_tool_signatures or () if isinstance(s, str)}
+    for candidate, conflicted in buffered.candidates():
+        name = _call_function_name(candidate)
+        if not name:
+            raise _invalid_native_tool("", usage)
+        if catalog is not None and name not in catalog:
+            continue
+        if conflicted:
+            raise _invalid_native_tool(name, usage)
+        tool = catalog[name] if catalog is not None else {}
+        schema = tool.get("parameters") or tool.get("input_schema")
+        required = schema.get("required") if isinstance(schema, dict) else None
+        for item in _ensure_native_tool_arguments([candidate], usage, strict=True):
+            if protected and _tool_call_signature(item) in protected:
+                saw_repeat = True
+                logger.debug("suppressed a completed native tool call replay")
+                continue
+            if isinstance(required, list) and required:
+                arguments = json.loads(item["function"]["arguments"])
+                if any(isinstance(key, str) and key not in arguments for key in required):
+                    raise InvalidNativeToolArguments(
+                        f"Trae upstream omitted required arguments for tool {name}",
+                        retryable=False,
+                        usage=usage,
+                        observed_model_event=True,
+                    )
+            base_id = item["id"]
+            suffix = 1
+            while item["id"] in used:
+                suffix += 1
+                item["id"] = f"{base_id}:{suffix}"
+            used.add(item["id"])
+            calls.append(item)
+            if parallel_tool_calls is False:
+                return calls, saw_repeat
+    return calls, saw_repeat
+
+
 async def translate_ide_stream(
     response,
     model: str,
@@ -2211,20 +2288,10 @@ async def translate_ide_stream(
 ):
     """Translate /api/ide chat or llm_raw_chat SSE into OpenAI SSE."""
     prefix_id = make_id()
-    tracker = ThinkingTracker()
-    tool_calls = ToolCallAccumulator(1 if parallel_tool_calls is False else None)
+    turn = _IdeTurn(model, upstream_metadata)
     completion_bytes = 0
     content_count = 0
-    pending_event = None
     last_queue_position = None
-    reasoning_text = ProtocolTextAccumulator()
-    response_text = ProtocolTextAccumulator()
-    final_usage = None
-    final_reason = "stop"
-    provider_model_name = ""
-    saw_completed_repeat = False
-    saw_terminal = False
-    terminal_event_pending = False
     started = not fail_on_empty
     pending_queue_chunks: list[str] = []
     # Preserve formatting without committing an otherwise empty probe stream.
@@ -2233,58 +2300,18 @@ async def translate_ide_stream(
     if started:
         yield openai_chunk(prefix_id, model, {"role": "assistant"})
 
-    async for line in _iter_stream_lines(response):
-        if line is _STREAM_HEARTBEAT:
+    async for frame in _iter_ide_frames(response):
+        if frame is _STREAM_HEARTBEAT:
             # The public dispatcher already emitted a parseable start frame.
             # Keep the wire active while Trae is still waiting for its first
             # token/tool frame as well as during later model pauses.
             yield _STREAM_HEARTBEAT_LINE
             continue
-        if line is None:
-            continue
-        raw = line.strip()
-        if not raw:
-            continue
-        if raw.lower().startswith("event:"):
-            pending_event = _normalize_event_name(raw[6:].strip())
-            # Keep the event line itself as a terminal marker.  The normal SSE
-            # form carries a final data frame after ``event: done``; retaining
-            # this pending bit also handles a clean close immediately after
-            # the event line without misclassifying it as truncation.
-            terminal_event_pending = pending_event == "done"
-            continue
-        if not raw.lower().startswith("data:"):
-            continue
-        payload = raw[5:].strip()
-        if payload.upper() == "[DONE]":
-            saw_terminal = True
-            break
-        try:
-            obj = json.loads(payload)
-        except Exception:
-            if terminal_event_pending:
-                saw_terminal = True
-                break
-            continue
-        if not isinstance(obj, dict):
-            if terminal_event_pending:
-                saw_terminal = True
-                break
-            continue
-        event_type = pending_event or _payload_event_name(obj)
-        pending_event = None
-        terminal_event_pending = False
-        _capture_upstream_metadata(upstream_metadata, obj)
-        if event_type == "error":
-            _raise_upstream_event_error(
-                obj,
-                content_count=content_count,
-                reasoning_text=reasoning_text,
-                tool_calls=tool_calls,
-                usage=final_usage,
-                upstream_metadata=upstream_metadata,
-            )
-        if event_type == "request_wait_in_queue" or obj.get("position") is not None:
+        event_type, obj = frame
+        if event_type == "request_wait_in_queue" or (
+            event_type not in {"error", "done"} and obj.get("position") is not None
+        ):
+            _capture_upstream_metadata(upstream_metadata, obj)
             position = obj.get("position", 0)
             if position != last_queue_position:
                 # Preserve the original Trae raw contract: queue notices are
@@ -2301,60 +2328,10 @@ async def translate_ide_stream(
                 else:
                     pending_queue_chunks.append(queue_chunk)
                 last_queue_position = position
-                logger.info(
-                    "upstream queue position model=%s position=%s", model, position
-                )
+                logger.info("upstream queue position model=%s position=%s", model, position)
             continue
-        if event_type == "token_usage":
-            final_usage = _map_usage(obj.get("usage") or obj)
-            continue
-
-        reported_provider = _provider_model_name({**obj, "event": event_type})
-        if reported_provider:
-            provider_model_name = reported_provider
-            _check_provider_model(model, reported_provider)
-
-        reasoning = _payload_reasoning_text(obj)
-        if not reasoning and event_type == "reasoning_delta":
-            reasoning = _payload_text_delta(obj)
-        raw_response = obj.get("response") if isinstance(obj.get("response"), str) else ""
-        # TraeCode's native llm_raw_chat emits incremental ``text_delta`` /
-        # ``translated_text`` events instead of the legacy cumulative
-        # ``response`` snapshots.  Feed those events through the same
-        # accumulator; old output frames remain unchanged.
-        if not raw_response and event_type in {
-            "text_delta",
-            "translated_text",
-            "accumulated",
-            "assistant_message",
-        }:
-            raw_response = _payload_text_delta(obj)
-        embedded_reasoning, visible_response = _split_embedded_reasoning(raw_response)
-        reasoning_delta, reasoning_calls = reasoning_text.add(reasoning)
-        if embedded_reasoning:
-            embedded_delta, embedded_calls = reasoning_text.add(embedded_reasoning)
-            reasoning_delta += embedded_delta
-            reasoning_calls.extend(embedded_calls)
-        response_delta, response_calls = response_text.add(visible_response)
-        calls = _calls_from_payload(obj)
-        calls.extend(reasoning_calls)
-        calls.extend(response_calls)
-        if _contains_completed_tool_repeat(calls, completed_tool_signatures):
-            saw_completed_repeat = True
-
-        tool_calls.add(
-            _filter_for_accumulator(
-                tool_calls,
-                calls,
-                allowed_tools,
-                tool_choice,
-                parallel_tool_calls,
-                completed_tool_signatures,
-            )
-        )
-
-        pending_text += response_delta
-        if pending_text and response_text.visible.strip():
+        pending_text += turn.add(event_type, obj, content_count)
+        if pending_text and turn.text.visible.strip():
             text_delta, pending_text = pending_text, ""
             if not started:
                 started = True
@@ -2366,38 +2343,8 @@ async def translate_ide_stream(
             content_count += 1
             yield openai_chunk(prefix_id, model, {"content": text_delta})
 
-        if obj.get("usage"):
-            final_usage = _map_usage(obj.get("usage"))
-        if obj.get("finish_reason"):
-            final_reason = str(obj.get("finish_reason"))
-        # Trae sometimes attaches a finish_reason/stop_reason to an
-        # intermediate cumulative snapshot.  It is metadata, not a terminal
-        # boundary.  Only an explicit done event or the [DONE] sentinel above
-        # terminates the upstream stream; otherwise consuming the rest is
-        # required to avoid truncating the answer.
-        if event_type == "done":
-            saw_terminal = True
-            final_reason = _payload_finish_reason(obj) or final_reason
-            break
-
-    reasoning_delta, reasoning_calls = reasoning_text.finalize()
-    response_delta, response_calls = response_text.finalize()
-    final_calls = reasoning_calls + response_calls
-    if _contains_completed_tool_repeat(final_calls, completed_tool_signatures):
-        saw_completed_repeat = True
-    tool_calls.add(
-        _filter_for_accumulator(
-            tool_calls,
-            final_calls,
-            allowed_tools,
-            tool_choice,
-            parallel_tool_calls,
-            completed_tool_signatures,
-        )
-    )
-
-    pending_text += response_delta
-    if pending_text and response_text.visible.strip():
+    pending_text += turn.finish_text()
+    if pending_text and turn.text.visible.strip():
         final_text_delta, pending_text = pending_text, ""
         if not started:
             started = True
@@ -2409,35 +2356,15 @@ async def translate_ide_stream(
         content_count += 1
         yield openai_chunk(prefix_id, model, {"content": final_text_delta})
 
-    reasoning_summary = (
-        compact_reasoning_text(reasoning_text.raw) if include_reasoning else ""
-    )
+    reasoning_summary = compact_reasoning_text(turn.reasoning.raw) if include_reasoning else ""
 
-    if terminal_event_pending:
-        saw_terminal = True
-    if not saw_terminal and require_terminal:
-        observed_model_event = bool(
-            content_count
-            or reasoning_text.raw
-            or tool_calls.has_calls
-            or final_usage is not None
-            or provider_model_name
-            or saw_completed_repeat
-            or (
-                isinstance(upstream_metadata, dict)
-                and upstream_metadata.get("usage_turn_id")
-            )
-        )
-        raise IncompleteUpstreamResponse(
-            "Trae raw upstream ended before its terminal event",
-            retryable=not observed_model_event,
-            usage=final_usage,
-            observed_model_event=observed_model_event,
-        )
-    tool_calls.set_calls(
-        _ensure_native_tool_arguments(
-            tool_calls.calls(), final_usage, strict=True
-        )
+    final_calls = turn.finish_tools(
+        require_terminal=require_terminal,
+        had_content=bool(content_count),
+        allowed_tools=allowed_tools,
+        tool_choice=tool_choice,
+        parallel_tool_calls=parallel_tool_calls,
+        completed_tool_signatures=completed_tool_signatures,
     )
     if reasoning_summary:
         if not started:
@@ -2451,27 +2378,16 @@ async def translate_ide_stream(
             model,
             {"reasoning_content": reasoning_summary},
         )
-    if tool_calls.has_calls:
+    if final_calls:
         if not started:
             started = True
             yield openai_chunk(prefix_id, model, {"role": "assistant"})
             for pending in pending_queue_chunks:
                 yield pending
             pending_queue_chunks.clear()
-        for chunk in _emit_complete_tool_calls(
-            prefix_id, model, tool_calls.calls()
-        ):
+        for chunk in _emit_complete_tool_calls(prefix_id, model, final_calls):
             yield chunk
-    if content_count == 0 and not tool_calls.has_calls and saw_completed_repeat:
-        raise RepeatedCompletedToolResponse(
-            "Trae upstream repeated only already completed tool calls",
-            retryable=False,
-            usage=final_usage,
-            observed_model_event=True,
-        )
-    required_error = _required_tool_error(
-        tool_choice, tool_calls.has_calls, tool_calls.calls()
-    )
+    required_error = _required_tool_error(tool_choice, bool(final_calls), final_calls)
     if required_error:
         yield openai_chunk(
             prefix_id,
@@ -2482,41 +2398,24 @@ async def translate_ide_stream(
         )
         yield "data: [DONE]\n\n"
         return
-    has_visible_content = bool(response_text.visible.strip())
-    if (
-        fail_on_empty
-        and not has_visible_content
-        and not tool_calls.has_calls
-        and not reasoning_summary
-    ):
-        observed_model_event = bool(
-            final_usage is not None
-            or reasoning_text.raw
-            or provider_model_name
-            or (
-                isinstance(upstream_metadata, dict)
-                and upstream_metadata.get("usage_turn_id")
-            )
-        )
-        raise EmptyUpstreamResponse(
-            "Trae raw upstream returned no text or tool call",
-            retryable=not observed_model_event,
-            usage=final_usage,
-            observed_model_event=observed_model_event,
-        )
+    has_visible_content = bool(turn.text.visible.strip())
+    if fail_on_empty and not has_visible_content and not final_calls and not reasoning_summary:
+        raise turn.empty_error()
 
+    usage = turn.usage
     if (
         usage_enricher is not None
-        and saw_terminal
-        and (has_visible_content or tool_calls.has_calls or reasoning_summary)
+        and turn.terminal
+        and (has_visible_content or final_calls or reasoning_summary)
     ):
-        enriched_usage = await usage_enricher(final_usage)
+        enriched_usage = await usage_enricher(usage)
         if enriched_usage is not None:
-            final_usage = enriched_usage
+            usage = enriched_usage
 
-    if content_count == 0 and not tool_calls.has_calls and not reasoning_summary:
-        yield openai_chunk(prefix_id, model, {"content": "(trae upstream returned an empty response)"})
-    usage = final_usage
+    if content_count == 0 and not final_calls and not reasoning_summary:
+        yield openai_chunk(
+            prefix_id, model, {"content": "(trae upstream returned an empty response)"}
+        )
     if forward_usage and usage is None:
         estimated = completion_bytes // 4 + (1 if completion_bytes else 0)
         usage = {"prompt_tokens": 0, "completion_tokens": estimated, "total_tokens": estimated}
@@ -2524,9 +2423,9 @@ async def translate_ide_stream(
         prefix_id,
         model,
         {},
-        finish_reason=_finish_reason(final_reason, tool_calls.has_calls),
+        finish_reason=_finish_reason(turn.finish_reason, bool(final_calls)),
         usage=usage if forward_usage else None,
-        provider_model_name=provider_model_name,
+        provider_model_name=turn.provider,
     )
     yield "data: [DONE]\n\n"
 
@@ -3609,195 +3508,36 @@ async def collect_nonstream_ide(
 ) -> dict:
     prefix_id = make_id()
     full = ""
-    reasoning_text = ProtocolTextAccumulator()
-    response_text = ProtocolTextAccumulator()
-    finish_reason = "stop"
-    usage = None
-    tool_calls = ToolCallAccumulator(1 if parallel_tool_calls is False else None)
-    pending_event = None
-    terminal_event_pending = False
-    saw_terminal = False
-    saw_completed_repeat = False
-    provider_model_name = ""
-    async for line in _iter_stream_lines(response):
-        if line is _STREAM_HEARTBEAT:
+    turn = _IdeTurn(model, upstream_metadata)
+    async for frame in _iter_ide_frames(response):
+        if frame is _STREAM_HEARTBEAT:
             continue
-        if not line:
-            continue
-        line = line.strip()
-        if line.lower().startswith("event:"):
-            pending_event = _normalize_event_name(line[6:].strip())
-            terminal_event_pending = pending_event == "done"
-            continue
-        if not line.lower().startswith("data:"):
-            continue
-        payload = line[5:].strip()
-        if payload.upper() == "[DONE]":
-            saw_terminal = True
-            break
-        try:
-            obj = json.loads(payload)
-        except Exception:
-            if terminal_event_pending:
-                saw_terminal = True
-                break
-            continue
-        if not isinstance(obj, dict):
-            if terminal_event_pending:
-                saw_terminal = True
-                break
-            continue
-        event_type = pending_event or _payload_event_name(obj)
-        pending_event = None
-        terminal_event_pending = False
-        _capture_upstream_metadata(upstream_metadata, obj)
-        if event_type == "error":
-            _raise_upstream_event_error(
-                obj,
-                content_count=len(full),
-                reasoning_text=reasoning_text,
-                tool_calls=tool_calls,
-                usage=usage,
-                upstream_metadata=upstream_metadata,
-            )
-        if event_type == "token_usage":
-            usage = _map_usage(obj.get("usage") or obj)
-            continue
-        reported_provider = _provider_model_name({**obj, "event": event_type})
-        if reported_provider:
-            provider_model_name = reported_provider
-            _check_provider_model(model, reported_provider)
-        reasoning = _payload_reasoning_text(obj)
-        if not reasoning and event_type == "reasoning_delta":
-            reasoning = _payload_text_delta(obj)
-        raw_response = obj.get("response") if isinstance(obj.get("response"), str) else ""
-        if not raw_response and event_type in {
-            "text_delta",
-            "translated_text",
-            "accumulated",
-            "assistant_message",
-        }:
-            raw_response = _payload_text_delta(obj)
-        embedded_reasoning, visible_response = _split_embedded_reasoning(raw_response)
-        reasoning_delta, reasoning_calls = reasoning_text.add(reasoning)
-        if embedded_reasoning:
-            embedded_delta, embedded_calls = reasoning_text.add(embedded_reasoning)
-            reasoning_delta += embedded_delta
-            reasoning_calls.extend(embedded_calls)
-        response_delta, response_calls = response_text.add(visible_response)
-        calls = _calls_from_payload(obj)
-        calls.extend(reasoning_calls)
-        calls.extend(response_calls)
-        if _contains_completed_tool_repeat(calls, completed_tool_signatures):
-            saw_completed_repeat = True
-        tool_calls.add(
-            _filter_for_accumulator(
-                tool_calls,
-                calls,
-                allowed_tools,
-                tool_choice,
-                parallel_tool_calls,
-                completed_tool_signatures,
-            )
-        )
-        if response_delta:
-            full += response_delta
-        if obj.get("finish_reason"):
-            finish_reason = str(obj.get("finish_reason"))
-        if obj.get("usage"):
-            usage = _map_usage(obj.get("usage"))
-        # See translate_ide_stream: finish_reason/stop_reason can be carried by
-        # an intermediate cumulative snapshot, so only an explicit done event
-        # ends this response.  [DONE] is handled above.
-        if event_type == "done":
-            saw_terminal = True
-            finish_reason = _payload_finish_reason(obj) or finish_reason
-            break
-    reasoning_delta, reasoning_calls = reasoning_text.finalize()
-    response_delta, response_calls = response_text.finalize()
-    final_calls = reasoning_calls + response_calls
-    if _contains_completed_tool_repeat(final_calls, completed_tool_signatures):
-        saw_completed_repeat = True
-    tool_calls.add(
-        _filter_for_accumulator(
-            tool_calls,
-            final_calls,
-            allowed_tools,
-            tool_choice,
-            parallel_tool_calls,
-            completed_tool_signatures,
-        )
+        event_type, obj = frame
+        full += turn.add(event_type, obj, len(full))
+    full += turn.finish_text()
+    reasoning_summary = compact_reasoning_text(turn.reasoning.raw) if include_reasoning else ""
+    final_calls = turn.finish_tools(
+        require_terminal=require_terminal,
+        had_content=bool(full.strip()),
+        allowed_tools=allowed_tools,
+        tool_choice=tool_choice,
+        parallel_tool_calls=parallel_tool_calls,
+        completed_tool_signatures=completed_tool_signatures,
     )
-    if response_delta:
-        full += response_delta
-    reasoning_summary = (
-        compact_reasoning_text(reasoning_text.raw) if include_reasoning else ""
-    )
-    if terminal_event_pending:
-        saw_terminal = True
-    if not saw_terminal and require_terminal:
-        observed_model_event = bool(
-            full
-            or reasoning_text.raw
-            or tool_calls.has_calls
-            or usage is not None
-            or provider_model_name
-            or saw_completed_repeat
-            or (
-                isinstance(upstream_metadata, dict)
-                and upstream_metadata.get("usage_turn_id")
-            )
-        )
-        raise IncompleteUpstreamResponse(
-            "Trae raw upstream ended before its terminal event",
-            retryable=not observed_model_event,
-            usage=usage,
-            observed_model_event=observed_model_event,
-        )
-    tool_calls.set_calls(
-        _ensure_native_tool_arguments(tool_calls.calls(), usage, strict=True)
-    )
-    if not full.strip() and not tool_calls.has_calls and saw_completed_repeat:
-        raise RepeatedCompletedToolResponse(
-            "Trae upstream repeated only already completed tool calls",
-            retryable=False,
-            usage=usage,
-            observed_model_event=True,
-        )
-    _ensure_required_tool_call(
-        tool_choice, tool_calls.has_calls, tool_calls.calls()
-    )
-    if (
-        fail_on_empty
-        and not full.strip()
-        and not reasoning_summary
-        and not tool_calls.has_calls
-    ):
-        observed_model_event = bool(
-            usage is not None
-            or reasoning_text.raw
-            or provider_model_name
-            or (
-                isinstance(upstream_metadata, dict)
-                and upstream_metadata.get("usage_turn_id")
-            )
-        )
-        raise EmptyUpstreamResponse(
-            "Trae raw upstream returned no text or tool call",
-            retryable=not observed_model_event,
-            usage=usage,
-            observed_model_event=observed_model_event,
-        )
+    _ensure_required_tool_call(tool_choice, bool(final_calls), final_calls)
+    if fail_on_empty and not full.strip() and not reasoning_summary and not final_calls:
+        raise turn.empty_error()
+    usage = turn.usage
     if (
         usage_enricher is not None
-        and saw_terminal
-        and (full.strip() or reasoning_summary or tool_calls.has_calls)
+        and turn.terminal
+        and (full.strip() or reasoning_summary or final_calls)
     ):
         enriched_usage = await usage_enricher(usage)
         if enriched_usage is not None:
             usage = enriched_usage
 
-    if not full.strip() and not reasoning_summary and not tool_calls.has_calls:
+    if not full.strip() and not reasoning_summary and not final_calls:
         full = "(trae upstream returned an empty response)"
     if usage is None:
         usage = {
@@ -3809,10 +3549,10 @@ async def collect_nonstream_ide(
         prefix_id,
         model,
         full or None,
-        _finish_reason(finish_reason, tool_calls.has_calls),
+        _finish_reason(turn.finish_reason, bool(final_calls)),
         usage,
-        tool_calls.calls(),
-        provider_model_name=provider_model_name,
+        final_calls,
+        provider_model_name=turn.provider,
         reasoning_content=reasoning_summary or None,
     )
 
