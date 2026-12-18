@@ -296,7 +296,7 @@ class CheckinDeviceTests(unittest.TestCase):
         refreshed_id = trae_client.checkin_device_id_for(refreshed)
 
         self.assertEqual(first_id, refreshed_id)
-        self.assertRegex(first_id, r"^\d{16}$")
+        self.assertRegex(first_id, r"^\d{15}$")
 
     def test_device_ids_are_distinct_between_accounts(self):
         first = _fake_jwt("account-42", 100)
@@ -324,7 +324,7 @@ class CheckinDeviceTests(unittest.TestCase):
         headers = trae_client.build_checkin_headers(_fake_jwt("account-44", 100))
 
         self.assertEqual(headers["x-device-type"], "windows")
-        self.assertRegex(headers["x-device-id"], r"^\d{16}$")
+        self.assertRegex(headers["x-device-id"], r"^\d{15}$")
         self.assertNotIn("x-os-version", headers)
         self.assertNotIn("x-app-version", headers)
 

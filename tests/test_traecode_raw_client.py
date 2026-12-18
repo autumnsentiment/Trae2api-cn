@@ -560,8 +560,8 @@ class TraeCodeRawBodyTests(unittest.TestCase):
         self.assertEqual(normalized["x-plugin-channel"], "desktop")
 
     def test_traecode_default_client_version_matches_344_report(self):
-        self.assertEqual(raw_client.TRAECODE_IDE_VERSION, "3.4.4")
-        self.assertEqual(raw_client.TRAECODE_IDE_VERSION_CODE, "20260212")
+        self.assertEqual(raw_client.TRAECODE_IDE_VERSION, "3.4.28")
+        self.assertEqual(raw_client.TRAECODE_IDE_VERSION_CODE, "20261130")
 
     def test_traecode_custom_headers_cannot_override_bound_identity_or_function(self):
         token = _jwt({"data": {"id": "bound-user"}})

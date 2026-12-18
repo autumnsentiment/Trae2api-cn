@@ -500,7 +500,7 @@ def common_params(
         digest = hashlib.sha256(
             f"trae{account_id}".encode("utf-8")
         ).hexdigest()
-        device_id = str(int(digest[:32], 16) % 10**16).zfill(16)
+        device_id = str(10**14 + (int(digest[:32], 16) % (9 * 10**14)))
     machine_seed = "\x1f".join(
         [account_id, str(device_id), "traework-linux-probe"]
     )
