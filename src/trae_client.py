@@ -526,11 +526,11 @@ def get_current_device() -> DeviceInfo:
     global _current_device
     if _current_device is None or _current_device.use_count >= _current_device.max_uses:
         device = DeviceInfo(
-            machine_id="".join(random.choices("0123456789abcdef", k=32)),
-            device_id=str(random.randint(10**17, 10**18 - 1)),
+            machine_id="".join(random.choices("0123456789abcdef", k=64)),
+            device_id=str(random.randint(10**14, 10**15 - 1)),
             brand=random.choice(_DEVICE_BRANDS),
             use_count=0,
-            max_uses=3 + random.randint(0, 2),
+            max_uses=int(os.environ.get("TRAECODE_DEVICE_MAX_USES", "500")),
         )
         _current_device = device
     _current_device.use_count += 1
@@ -884,7 +884,7 @@ def checkin_device_id_for(token: str, account_id: str = "") -> str:
         return _CHECKIN_DEVICE_IDS[cache_key]
     material = identity if generation <= 0 else f"{identity}#gen{generation}"
     digest = hashlib.sha256(material.encode("utf-8")).hexdigest()
-    did = str(int(digest, 16) % 10**16).zfill(16)
+    did = str(10**14 + (int(digest[:32], 16) % (9 * 10**14)))
     _CHECKIN_DEVICE_IDS[cache_key] = did
     return did
 

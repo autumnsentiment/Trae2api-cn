@@ -59,9 +59,9 @@ TRAECODE_DEFAULT_GATEWAY = (
     os.environ.get("TRAE_CODE_BASE_URL")
     or "https://trae-api-cn.mchost.guru"
 ).rstrip("/")
-TRAECODE_IDE_VERSION = os.environ.get("TRAE_CODE_IDE_VERSION", "3.4.4")
+TRAECODE_IDE_VERSION = os.environ.get("TRAE_CODE_IDE_VERSION", "3.4.28")
 TRAECODE_IDE_VERSION_CODE = os.environ.get(
-    "TRAE_CODE_IDE_VERSION_CODE", "20260212"
+    "TRAE_CODE_IDE_VERSION_CODE", "20261130"
 )
 TRAECODE_DEFAULT_FUNCTION = "chat_v3"
 TRAECODE_SOLO_FUNCTIONS = {
